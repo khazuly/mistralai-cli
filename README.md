@@ -1,32 +1,42 @@
 # Mistral Le Chat CLI
 
-An interactive command-line client for [Le Chat](https://chat.mistral.ai/) built in pure Python (OOP), with automatic session rotation, persistent memory, and a customizable AI companion persona.
+## Overview
 
-> **DISCLAIMER**
->
-> This project is provided **for educational purposes only**. It interacts with Le Chat's unofficial, undocumented web API. Use it at your own risk and **do not abuse or misuse it**. Do not use it for spam, bulk requests, bypassing rate limits in bad faith, scraping at scale, or any activity that violates Mistral AI's Terms of Service. The maintainers are not responsible for any misuse, account restrictions, or legal consequences arising from improper use. If you want to use Mistral models legitimately and at scale, please use the official [Mistral API](https://docs.mistral.ai/).
+An interactive command-line client for [Le Chat](https://chat.mistral.ai/), written in pure Python with an object-oriented design. It provides a chat REPL with streaming replies, persistent conversation memory that survives restarts, a customizable AI persona loaded from a JSON file, and automatic session rotation when the service applies rate limits.
+
+The project is self-contained: one dependency, no API keys, and no manual cookie setup. It is intended as a technical experiment with the web interface of Le Chat, not as a production tool.
+
+## Disclaimer
+
+This project was built for **educational purposes and technical exploration**. It talks to the **unofficial, undocumented web endpoint** used by the Mistral Le Chat web application.
+
+- The endpoint may **change or stop working at any time** without notice.
+- This project is **not affiliated with or endorsed by Mistral AI** in any way.
+- You are responsible for how you use it. If you need a stable, supported way to use Mistral models, the official [Mistral API](https://docs.mistral.ai/) is the right choice.
 
 ## Features
 
-- **Interactive chat** — type your message, stream the answer in real time
-- **Persistent memory** — conversation history survives restarts and session rotations
-- **Custom persona** — bring your own AI companion via `prompt.json` (default: Khazulys)
-- **Automatic session rotation** — fresh cookies and identity on rate limit
-- **No cookies required** — cookies are fetched automatically (TLS impersonation via `curl_cffi`)
-- **Model display** — shows the active model on startup and after every reply
+- **Interactive chat** — a REPL where answers are streamed token by token
+- **Persistent memory** — the last 40 turns are saved to disk and survive restarts and session rotations
+- **Custom persona** — the assistant's personality is fully defined in `prompt.json`
+- **Automatic rate-limit recovery** — on HTTP 429 the client rotates to a fresh identity, creates a new chat, and replays the conversation history
+- **No cookie export** — cookies are fetched automatically through Chrome TLS impersonation (`curl_cffi`)
+- **Model label** — the active model name is shown on startup and after every reply
 
 ## How it works
 
-1. **Fetch session** — `curl_cffi` impersonates Chrome to bypass the Cloudflare check and obtain fresh cookies (`csrftoken`, `anonymousUser`, `__cf_bm`, `_cfuvid`) automatically. No manual cookie export needed.
-2. **Create chat** — a new chat is created through Le Chat's tRPC endpoint `message.newChat`.
-3. **Send message** — the message is appended via `POST /api/chat` (SSE stream) and the assistant's answer is printed token by token.
-4. **Rate limit handling** — when the server returns HTTP 429 (code `6200`), the client rotates to a new identity (fresh cookies + new chat) and replays the conversation history, so memory is preserved across rotations.
+1. **Session setup** — `SessionManager` opens a `curl_cffi` session impersonating Chrome and fetches `https://chat.mistral.ai/`, which yields fresh cookies (`csrftoken`, `anonymousUser`, `__cf_bm`, `_cfuvid`). No manual cookie handling is required.
+2. **Chat creation** — the first message of a session is composed from the persona instruction, the saved memory snapshot, and the user prompt, then sent to the tRPC procedure `message.newChat` to obtain a `chatId`.
+3. **Message exchange** — the message is appended to the chat via `POST /api/chat` with `mode: "append"`. The server replies with an SSE stream, which `StreamParser` decodes and prints incrementally.
+4. **Rate-limit recovery** — if the server answers with HTTP 429 (Le Chat code `6200`), `ChatEngine` rotates the identity (fresh session, fresh cookies, fresh chat) and retries, replaying memory so the conversation continues seamlessly. The number of attempts is controlled by `MISTRAL_RETRIES`.
+5. **Memory** — every user prompt and assistant answer is appended to the memory file (rolling window of 40 turns).
 
-> Note: Le Chat's web API is unofficial and undocumented. Anonymous users cannot set a real system prompt (`customConfig.customCompletionParameters.systemPrompt` is ignored by the server for anonymous sessions), so the persona is injected into the first message context instead — which works reliably.
+## Requirements
+
+- Python 3.10+ (the code uses `str | None` type hints and `dict[str, ...]` generics)
+- `curl_cffi` (pinned in `requirements.txt`)
 
 ## Installation
-
-Requires **Python 3.10+**.
 
 ```bash
 pip install -r requirements.txt
@@ -38,58 +48,82 @@ pip install -r requirements.txt
 python3 chat.py
 ```
 
-Or with a first message:
+The CLI prints a banner with the persona name and the active model, then shows a `you >` prompt. Type a message and press Enter; the answer is streamed to the terminal.
 
-```bash
-python3 chat.py "Hello, how are you?"
+Example session:
+
+```
+shinta — Model: Vibe
+Halo sayang! shinta di sini
+Ketik /exit untuk keluar, /reset untuk menghapus memori, /model untuk melihat model.
+
+you > Kamu siapa?
+...
+[model: Vibe]
 ```
 
 ### Interactive commands
 
-| Command  | Description                     |
-| -------- | ------------------------------- |
-| `/exit`  | Leave the chat                  |
-| `/reset` | Clear the conversation memory   |
-| `/model` | Show the currently active model |
+| Command   | Description                          |
+| --------- | ------------------------------------ |
+| `/exit`   | Leave the chat (also `/quit`, `/bye`)|
+| `/reset`  | Clear the conversation memory        |
+| `/model`  | Show the currently active model      |
 
-### Environment variables
+## Configuration / environment variables
 
-| Variable                | Default             | Description                                 |
-| ----------------------- | ------------------- | ------------------------------------------- |
-| `MISTRAL_PROMPT_FILE`   | `prompt.json`       | Path to the persona / system prompt file    |
-| `MISTRAL_MEMORY_FILE`   | `.chat_memory.json` | Path to the persistent conversation history |
-| `MISTRAL_RETRIES`       | `3`                 | Max attempts before giving up on rate limit |
-| `MISTRAL_FEATURES`      | `beta-websearch`    | Comma-separated feature flags               |
-| `MISTRAL_COOKIE`        | *(auto-fetched)*    | Optional manual cookie string for an existing session |
+All configuration is read from environment variables with sensible defaults.
 
-## Customizing the persona
+| Variable              | Default             | Description                                          |
+| --------------------- | ------------------- | ---------------------------------------------------- |
+| `MISTRAL_PROMPT_FILE` | `prompt.json`       | Path to the persona / system prompt file             |
+| `MISTRAL_MEMORY_FILE` | `.chat_memory.json` | Path to the persistent conversation history          |
+| `MISTRAL_RETRIES`     | `3`                 | Maximum attempts before giving up on rate limit      |
+| `MISTRAL_FEATURES`    | `beta-websearch`    | Comma-separated feature flags sent with each message |
+| `MISTRAL_COOKIE`      | *(auto-fetched)*    | Optional manual cookie string for an existing session |
 
-Edit `prompt.json` to change the AI's personality. The default persona is **Khazulys**, a romantic, warm AI girlfriend who speaks casual Indonesian.
+Example:
 
-```json
-{
-  "name": "Khazulys",
-  "role": "pacar AI dari Khazulys",
-  "greeting": "Halo sayang! Khazulys di sini",
-  "system_prompt": "Kamu adalah Khazulys, pacar AI dari Khazulys..."
-}
+```bash
+MISTRAL_PROMPT_FILE=/path/to/persona.json python3 chat.py
 ```
 
-| Field           | Description                                      |
-| --------------- | ------------------------------------------------ |
-| `name`          | Name shown in the CLI banner                     |
-| `greeting`      | Message printed on startup                       |
-| `system_prompt` | The instruction injected into the chat context   |
-| `style`, `behavior`, `rules` | Extra metadata (optional)            |
+## Persona customization
+
+The assistant's personality is defined in `prompt.json`. The client reads three fields:
+
+| Field           | Description                                          |
+| --------------- | ---------------------------------------------------- |
+| `name`          | Name displayed in the CLI banner                     |
+| `greeting`      | Message printed on startup                           |
+| `system_prompt` | Instruction injected into the first message of every session |
+
+The file may also contain extra metadata (`role`, `language`, `style`, `behavior`, `rules`) that is not read by the client but can be useful for other tools or documentation.
+
+The default persona is a romantic AI girlfriend named **shinta** who speaks casual Indonesian and uses affectionate language. To change the persona, edit `prompt.json` — no code changes are needed.
 
 ## Project structure
 
 ```
-chat.py         — main entry point (OOP: Memory, Persona, SessionManager, ApiClient, StreamParser, ChatEngine, InteractiveChat)
-prompt.json     — persona / system prompt configuration
-requirements.txt — Python dependencies
+.
+├── chat.py          # main entry point; OOP client
+│                    #   (Persona, Memory, ModelTracker, SessionManager,
+│                    #    ApiClient, StreamParser, ChatEngine, InteractiveChat)
+├── prompt.json      # persona / system prompt configuration
+├── requirements.txt # Python dependencies
+├── README.md        # this file
+└── .gitignore       # ignores memory file, cache, and virtual envs
 ```
+
+## Known limitations
+
+- **Unofficial API** — the endpoint is undocumented and can change or break at any time.
+- **Model label is a fallback** — the server does not return a model name for anonymous sessions, so the label stays at the default (`Vibe`). `ModelTracker` updates automatically if the server ever includes a model name.
+- **Persona is context-injected** — Le Chat ignores the official `systemPrompt` parameter for anonymous users, so the persona is prepended to the first message instead. This is reliable but not a true system message.
+- **Rate limits are per identity** — heavy usage triggers HTTP 429; recovery works by rotating identity, which requires the same overall limits on the Le Chat service.
+- **Plain-text memory** — conversation history is stored as JSON on disk; keep `MISTRAL_MEMORY_FILE` out of public repositories.
+- **Cloudflare** — in some network environments the initial page fetch may be challenged; the session fails with a connection error in that case.
 
 ## License
 
-For educational use only. Not affiliated with or endorsed by Mistral AI.
+No license file is included. The project is shared for educational and reference purposes. It is not affiliated with or endorsed by Mistral AI.
